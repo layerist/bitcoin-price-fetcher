@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CoinMarketCap Cryptocurrency Tracker v12.2
+CoinMarketCap Cryptocurrency Tracker v12.3
 
 Production-oriented single-process CMC price poller.
 
@@ -30,6 +30,13 @@ Key improvements over v10:
 - Checks structured CMC errors even when returned with a non-2xx status.
 - Validates returned asset identities before using their prices.
 
+Additional improvements in v12.3:
+- Keeps ID-based cache entries separate from ambiguous symbol-based entries.
+- Restores ID-mode cached fallbacks and checks quote age before every comparison.
+- Preserves JSON decimal precision and retries malformed nonempty quote responses.
+- Honors capped Retry-After consistently and clears connection pools before retries.
+- Rejects cache/log path collisions and avoids logging raw transport error details.
+
 Required environment variable:
     CMC_API_KEY
 
@@ -54,7 +61,7 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, InvalidOperation, ROUND_HALF_UP
 from email.utils import parsedate_to_datetime
 from enum import Enum
 from logging.handlers import RotatingFileHandler
@@ -69,7 +76,7 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 APP_NAME = "cmc-tracker"
-APP_VERSION = "12.2"
+APP_VERSION = "12.3"
 DEFAULT_API_URL = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest"
 DEFAULT_CACHE_FILE = "cmc_price_cache.json"
 DEFAULT_LOG_FILE = "cmc_tracker.log"
@@ -101,7 +108,7 @@ class PermanentAPIError(RuntimeError):
 
 @dataclass(slots=True)
 class Config:
-    api_key: str
+    api_key: str = field(repr=False)
     api_url: str = DEFAULT_API_URL
     default_symbols: tuple[str, ...] = ("BTC",)
     default_ids: tuple[int, ...] = ()
@@ -129,7 +136,7 @@ class Config:
     max_log_size: int = 10 * 1024 * 1024
     backup_count: int = 5
     jitter_mode: str = "full"
-    proxy_url: str | None = None
+    proxy_url: str | None = field(default=None, repr=False)
     verify_tls: bool = True
 
     @property
@@ -139,9 +146,15 @@ class Config:
     def validate(self, *, require_api_key: bool = True) -> None:
         if require_api_key and not self.api_key:
             raise ConfigError("Missing environment variable: CMC_API_KEY")
-        parsed = urlparse(self.api_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ConfigError("CMC_API_URL must be a valid http(s) URL")
+        try:
+            parsed = urlparse(self.api_url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.fragment):
+                raise ValueError
+            parsed.port  # Validate the port before requests sees the URL.
+        except ValueError as exc:
+            raise ConfigError("CMC_API_URL must be a valid http(s) URL without credentials or fragment") from exc
         floats = {
             "default_interval": self.default_interval,
             "min_interval": self.min_interval,
@@ -179,13 +192,25 @@ class Config:
         if self.jitter_mode not in {"none", "full", "equal"}:
             raise ConfigError("jitter_mode must be one of: none, full, equal")
         if self.proxy_url:
-            proxy = urlparse(self.proxy_url)
-            if proxy.scheme.lower() not in {"http", "https", "socks4", "socks4a", "socks5", "socks5h"} or not proxy.hostname:
-                raise ConfigError("CMC_PROXY_URL must be a valid HTTP(S) or SOCKS proxy URL")
             try:
+                proxy = urlparse(self.proxy_url)
+                if proxy.scheme.lower() not in {"http", "https", "socks4", "socks4a", "socks5", "socks5h"} or not proxy.hostname:
+                    raise ValueError
                 proxy.port
             except ValueError as exc:
-                raise ConfigError("CMC_PROXY_URL has an invalid port") from exc
+                raise ConfigError("CMC_PROXY_URL must be a valid HTTP(S) or SOCKS proxy URL") from exc
+        if not require_api_key:
+            return  # CLI paths may still override the environment defaults.
+        # Rotating logs must never overwrite the cache, including on rollover.
+        cache_path = self.cache_file.resolve()
+        log_path = self.log_file.resolve()
+        if (cache_path == log_path or
+                (cache_path.parent == log_path.parent and
+                 cache_path.name.startswith(log_path.name + ".") and
+                 cache_path.name[len(log_path.name) + 1:].isdigit())):
+            raise ConfigError("Cache file must differ from the log file and its backups")
+        if cache_path.exists() and log_path.exists() and cache_path.samefile(log_path):
+            raise ConfigError("Cache and log files refer to the same file")
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -419,6 +444,7 @@ class PricePoint:
     convert: str
     price: Decimal
     fetched_at: str
+    asset_id: int | None = None
 
 
 class PriceCache:
@@ -464,15 +490,22 @@ class PriceCache:
                 if not isinstance(key, str) or not isinstance(item, Mapping):
                     continue
                 try:
-                    symbol = str(item["symbol"]).upper()
-                    convert = str(item["convert"]).upper()
+                    symbol = item["symbol"]
+                    convert = item["convert"]
+                    fetched_at = item["fetched_at"]
+                    if not all(isinstance(v, str) and v.strip() for v in (symbol, convert, fetched_at)):
+                        continue
+                    symbol, convert = symbol.upper(), convert.upper()
+                    asset_id = item.get("asset_id")
+                    if asset_id is not None and (type(asset_id) is not int or asset_id <= 0):
+                        continue
                     price = Decimal(str(item["price"]))
-                    fetched_at = str(item["fetched_at"])
                     if not price.is_finite() or price < 0:
                         continue
-                    if key != cache_key(symbol, convert) or parse_iso_age(fetched_at) is None:
+                    identifier = asset_id if asset_id is not None else symbol
+                    if key != cache_key(identifier, convert) or parse_iso_age(fetched_at) is None:
                         continue
-                    out[key] = PricePoint(symbol, convert, price, fetched_at)
+                    out[key] = PricePoint(symbol, convert, price, fetched_at, asset_id)
                 except (KeyError, TypeError, ValueError, InvalidOperation):
                     continue
             return out
@@ -482,7 +515,11 @@ class PriceCache:
             "version": self.VERSION,
             "updated_at": utc_now_iso(),
             "prices": {
-                k: {**asdict(v), "price": str(v.price)} for k, v in sorted(prices.items())
+                k: {
+                    **{name: value for name, value in asdict(v).items() if value is not None},
+                    "price": str(v.price),
+                }
+                for k, v in sorted(prices.items())
             },
         }
         encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
@@ -523,6 +560,7 @@ class FetchResult:
     request_count: int = 0
     transport_failed: bool = False
     circuit_open: bool = False
+    id_symbols: dict[int, str] = field(default_factory=dict)
 
 
 # ---------- helpers ----------
@@ -532,8 +570,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def cache_key(symbol: str, convert: str) -> str:
-    return f"{symbol}/{convert}"
+def cache_key(symbol: Identifier, convert: str) -> str:
+    # The prefix cannot collide with a valid CLI symbol. Legacy symbol keys
+    # retain their original format and remain readable.
+    label = f"id:{symbol}" if isinstance(symbol, int) else symbol
+    return f"{label}/{convert}"
 
 
 def parse_iso_age(timestamp: str) -> float | None:
@@ -546,7 +587,7 @@ def parse_iso_age(timestamp: str) -> float | None:
         if age < -300.0:
             return None
         return max(0.0, age)
-    except (TypeError, ValueError, OverflowError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -610,16 +651,24 @@ def extract_error(payload: Mapping[str, Any]) -> tuple[int, str] | None:
     if not isinstance(status, Mapping):
         return None
     raw_code = status.get("error_code", 0)
-    try:
-        code = int(raw_code or 0)
-    except (TypeError, ValueError, OverflowError):
+    if type(raw_code) is int:
+        code = raw_code
+    elif isinstance(raw_code, str):
+        try:
+            code = int(raw_code)
+        except ValueError:
+            code = -1
+    else:
         code = -1
     if code == 0:
         return None
     return code, str(status.get("error_message") or f"CMC error {code}")
 
 
-def check_cmc_error(payload: Mapping[str, Any], retry_after: float | None = None) -> None:
+def check_cmc_error(
+    payload: Mapping[str, Any], retry_after: float | None = None, *,
+    http_status: int | None = None,
+) -> None:
     error = extract_error(payload)
     if error is None:
         return
@@ -628,13 +677,16 @@ def check_cmc_error(payload: Mapping[str, Any], retry_after: float | None = None
     if code in RETRYABLE_CMC_CODES:
         # CMC minute limits normally reset after 60 seconds. Without a
         # Retry-After header, a generic 1-2 second backoff can exhaust credits.
-        delay = 60.0 if code == 1008 and retry_after is None else retry_after
+        delay = 60.0 if retry_after is None else retry_after
         raise RetryableError(detail, delay)
     # Daily/monthly quota exhaustion, auth and plan errors need operator action
     # or a quota reset; do not endlessly retry HTTP 429 for these codes.
     if code in PERMANENT_CMC_CODES:
         raise PermanentAPIError(detail)
-    # Unknown structured codes should not be retried blindly (e.g. invalid input).
+    # Unknown structured errors on transient HTTP responses can be generated
+    # by gateways, rather than CMC. Known permanent CMC errors still win.
+    if http_status is not None and (http_status in RETRYABLE_STATUS or 500 <= http_status < 600):
+        raise RetryableError(f"HTTP {http_status}: {detail}", retry_after)
     raise PermanentAPIError(f"Unrecognized {detail}")
 
 
@@ -655,10 +707,11 @@ def _matching_data_items(
             item_id = item.get("id")
             if item_id is None:
                 return direct  # Compatibility with minimal, ID-keyed responses.
-            try:
-                return int(item_id) == identifier
-            except (ValueError, TypeError, OverflowError):
-                return False
+            if type(item_id) is int:
+                return item_id == identifier
+            if isinstance(item_id, str) and item_id.isascii() and item_id.isdigit():
+                return item_id.lstrip("0") == str(identifier)
+            return False
         symbol = item.get("symbol")
         return (direct and symbol is None) or (
             isinstance(symbol, str) and symbol.upper() == identifier.upper()
@@ -677,7 +730,8 @@ def _matching_data_items(
 
 
 def parse_prices(
-    payload: Mapping[str, Any], identifiers: Sequence[Identifier], convert: str
+    payload: Mapping[str, Any], identifiers: Sequence[Identifier], convert: str,
+    *, matched_ids: dict[int, str] | None = None,
 ) -> tuple[dict[str, Decimal], tuple[str, ...]]:
     check_cmc_error(payload)
 
@@ -692,8 +746,13 @@ def parse_prices(
         found = False
         for item in _matching_data_items(data, identifier):
             try:
-                symbol = str(item.get("symbol") or label).strip().upper()
-                if not symbol:
+                raw_symbol = item.get("symbol")
+                if raw_symbol is None:
+                    raw_symbol = label
+                if not isinstance(raw_symbol, str):
+                    continue
+                symbol = raw_symbol.strip().upper()
+                if not symbol or not symbol.isprintable():
                     continue
                 quote = item["quote"]
                 if not isinstance(quote, Mapping):
@@ -719,12 +778,18 @@ def parse_prices(
                     "query these IDs separately to avoid ambiguous cache keys"
                 )
             prices[symbol] = value
+            if isinstance(identifier, int) and matched_ids is not None:
+                matched_ids[identifier] = symbol
             found = True
             break
         if not found:
             missing.append(label)
     if not prices:
-        raise PermanentAPIError(f"No valid price data for: {', '.join(map(str, identifiers))}")
+        detail = f"No valid price data for: {', '.join(map(str, identifiers))}"
+        if data:
+            # A nonempty but malformed response is not proof of invalid input.
+            raise RetryableError(detail)
+        raise PermanentAPIError(detail)
     return prices, tuple(missing)
 
 
@@ -733,6 +798,7 @@ def decode_response(
     identifiers: Sequence[Identifier],
     convert: str,
     cfg: Config,
+    *, matched_ids: dict[int, str] | None = None,
 ) -> tuple[dict[str, Decimal], tuple[str, ...]]:
     retry_after = parse_retry_after(response.headers.get("Retry-After"), cfg.max_retry_after)
     status = response.status_code
@@ -745,14 +811,14 @@ def decode_response(
     # structured errors before applying the generic HTTP status classification.
     payload: Any = None
     try:
-        payload = response.json()
-    except ValueError as exc:
+        payload = response.json(parse_float=Decimal)
+    except (ValueError, DecimalException, RecursionError) as exc:
         if status == 429:
             raise RetryableError("HTTP 429: invalid JSON response", retry_after) from exc
         if 200 <= status < 300:
             raise RetryableError("Invalid JSON response", retry_after) from exc
     if isinstance(payload, Mapping):
-        check_cmc_error(payload, retry_after)
+        check_cmc_error(payload, retry_after, http_status=status)
 
     # CDN/proxy errors (e.g. 520/522/524) should not terminate the poller.
     if status in RETRYABLE_STATUS or 500 <= status < 600:
@@ -762,15 +828,37 @@ def decode_response(
     if status == 402:
         raise PermanentAPIError("HTTP 402: CMC account/payment/plan activation problem")
     if not 200 <= status < 300:
-        detail = response.text[:300].replace("\r", " ").replace("\n", " ")
-        raise PermanentAPIError(f"HTTP {status}: {detail}")
+        # Unstructured bodies may contain echoed credentials or proxy diagnostics.
+        raise PermanentAPIError(f"HTTP {status}: unexpected non-success response")
     if not isinstance(payload, Mapping):
         raise RetryableError("Unexpected JSON root type", retry_after)
-    return parse_prices(payload, identifiers, convert)
+    try:
+        return parse_prices(payload, identifiers, convert, matched_ids=matched_ids)
+    except RetryableError as exc:
+        if exc.retry_after is None:
+            exc.retry_after = retry_after
+        raise
 
 
 def interruptible_wait(stop_event: threading.Event, seconds: float) -> bool:
-    return stop_event.wait(max(0.0, seconds))
+    # threading.wait raises OverflowError on very large configured delays.
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if stop_event.wait(min(remaining, threading.TIMEOUT_MAX / 2)):
+            return True
+    return True
+
+
+def safe_error_text(message: object, cfg: Config) -> str:
+    text = str(message)
+    if cfg.api_key:
+        text = text.replace(cfg.api_key, "[redacted]")
+    if cfg.proxy_url:
+        text = text.replace(cfg.proxy_url, "[redacted proxy]")
+    return " ".join(text.splitlines())[:1000]
 
 
 # ---------- fetch ----------
@@ -823,22 +911,30 @@ def fetch_prices(
             metrics.record_request(time.perf_counter() - started)
             transport_failed = True
             last_wait = compute_backoff(attempt, cfg)
-            logger.warning("Attempt %d/%d transport error: %s", attempt, max_attempts, exc)
+            # Exception strings can contain proxy credentials and request URLs.
+            logger.warning("Attempt %d/%d transport error: %s", attempt, max_attempts, type(exc).__name__)
+            # Closing the adapters clears stale pools now, not only after all retries.
+            session.close()
         else:
             latency = time.perf_counter() - started
             requests_made += 1
             metrics.record_request(latency)
             try:
-                prices, missing = decode_response(response, identifiers, convert, cfg)
+                matched_ids: dict[int, str] = {}
+                prices, missing = decode_response(
+                    response, identifiers, convert, cfg, matched_ids=matched_ids
+                )
             except PermanentAPIError as exc:
                 metrics.record_operation(False)
                 breaker.cancel_probe()
-                logger.error("Permanent API error: %s", exc)
-                return FetchResult({}, permanent_error=str(exc), request_count=requests_made,
+                detail = safe_error_text(exc, cfg)
+                logger.error("Permanent API error: %s", detail)
+                return FetchResult({}, permanent_error=detail, request_count=requests_made,
                                    transport_failed=transport_failed)
             except RetryableError as exc:
-                last_wait = exc.retry_after if exc.retry_after is not None else compute_backoff(attempt, cfg)
-                logger.warning("Attempt %d/%d failed: %s", attempt, max_attempts, exc)
+                last_wait = (min(cfg.max_retry_after, max(0.0, exc.retry_after))
+                             if exc.retry_after is not None else compute_backoff(attempt, cfg))
+                logger.warning("Attempt %d/%d failed: %s", attempt, max_attempts, safe_error_text(exc, cfg))
             else:
                 metrics.record_operation(True)
                 breaker.success()
@@ -850,7 +946,7 @@ def fetch_prices(
                     response.headers.get("X-RateLimit-Remaining", "?"),
                 )
                 return FetchResult(prices, missing, request_count=requests_made,
-                                   transport_failed=transport_failed)
+                                   transport_failed=transport_failed, id_symbols=matched_ids)
             finally:
                 response.close()
 
@@ -870,7 +966,7 @@ def fetch_prices(
 
 
 def format_price(price: Decimal) -> str:
-    absolute = abs(price)
+    absolute = price.copy_abs()
     if absolute >= Decimal("1"):
         quant = Decimal("0.01")
     elif absolute >= Decimal("0.01"):
@@ -878,9 +974,12 @@ def format_price(price: Decimal) -> str:
     else:
         quant = Decimal("0.0000000001")
     try:
-        return f"{price.quantize(quant, rounding=ROUND_HALF_UP):,f}"
-    except InvalidOperation:
-        return format(price, "f")
+        rounded = price.quantize(quant, rounding=ROUND_HALF_UP)
+        if price and not rounded:
+            return f"{price:.8g}"
+        return f"{rounded:,f}"
+    except DecimalException:
+        return str(price)
 
 
 def emit_prices(prices: Mapping[str, Decimal], previous: Mapping[str, Decimal], convert: str, logger: logging.Logger, json_output: bool) -> None:
@@ -896,15 +995,21 @@ def emit_prices(prices: Mapping[str, Decimal], previous: Mapping[str, Decimal], 
         old = previous.get(symbol)
         delta = ""
         if old is not None and old != 0:
-            pct = (price - old) / old * Decimal("100")
-            arrow = "↑" if pct > 0 else "↓" if pct < 0 else "→"
-            delta = f" ({arrow} {pct:+.3f}%)"
+            try:
+                pct = (price - old) / old * Decimal("100")
+                arrow = "↑" if pct > 0 else "↓" if pct < 0 else "→"
+                delta = f" ({arrow} {pct:+.3f}%)"
+            except DecimalException:
+                logger.debug("Price change outside decimal range for %s", symbol)
         logger.info("[%s/%s] %s %s%s", symbol, convert, format_price(price), convert, delta)
 
 
-def log_cached_prices(symbols: Sequence[str], convert: str, cache: Mapping[str, PricePoint], cfg: Config, logger: logging.Logger) -> None:
-    for symbol in symbols:
-        point = cache.get(cache_key(symbol, convert))
+def log_cached_prices(identifiers: Sequence[Identifier], convert: str, cache: Mapping[str, PricePoint], cfg: Config, logger: logging.Logger) -> None:
+    for identifier in identifiers:
+        point = cache.get(cache_key(identifier, convert))
+        symbol = str(identifier) if not isinstance(identifier, int) else f"ID {identifier}"
+        if point is not None and isinstance(identifier, int):
+            symbol = f"{point.symbol} ({symbol})"
         if point is None:
             logger.error("[%s/%s] No current or cached price", symbol, convert)
             continue
@@ -919,13 +1024,35 @@ def next_interval_after_failure(current: float, target: float, retry_after: floa
     return min(cfg.max_interval, max(cfg.min_interval, floor, current + cfg.interval_step))
 
 
-def install_signal_handlers(stop_event: threading.Event, logger: logging.Logger) -> None:
+class ShutdownEvent(threading.Event):
+    """Signal handlers only set a flag; never acquire an Event or logging lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.signum: int | None = None
+
+    def is_set(self) -> bool:
+        return self.signum is not None or super().is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while not self.is_set():
+            remaining = 0.25 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if super().wait(min(remaining, 0.25)):
+                return True
+        return True
+
+
+def install_signal_handlers(stop_event: ShutdownEvent) -> dict[int, Any]:
     def handler(signum: int, _frame: object) -> None:
-        logger.info("Shutdown requested by signal %s", signum)
-        stop_event.set()
-    signal.signal(signal.SIGINT, handler)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, handler)
+        stop_event.signum = signum
+
+    previous: dict[int, Any] = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous[signum] = signal.signal(signum, handler)
+    return previous
 
 
 # ---------- tracker ----------
@@ -935,8 +1062,7 @@ def track_prices(
     cfg: Config, identifiers: Sequence[Identifier], convert: str, target_interval: float,
     logger: logging.Logger, *, id_mode: bool, once: bool, json_output: bool
 ) -> int:
-    stop = threading.Event()
-    install_signal_handlers(stop, logger)
+    stop = ShutdownEvent()
     cache_store = PriceCache(cfg.cache_file, logger)
     cache = cache_store.load()
     removed = prune_cache(cache, cfg.cache_prune_age)
@@ -947,15 +1073,6 @@ def track_prices(
         except OSError as exc:
             logger.warning("Could not persist pruned cache: %s", exc)
 
-    requested_symbols = tuple(str(x).upper() for x in identifiers) if not id_mode else ()
-    # Do not compare a fresh quote against a weeks-old cached quote.
-    last_prices = {
-        s: cache[cache_key(s, convert)].price
-        for s in requested_symbols
-        if cache_key(s, convert) in cache
-        and (age := parse_iso_age(cache[cache_key(s, convert)].fetched_at)) is not None
-        and age <= cfg.cache_max_age
-    }
     session = create_session(cfg)
     breaker = CircuitBreaker(cfg.failure_threshold, cfg.recovery_time)
     metrics = Metrics(cfg.metrics_window)
@@ -967,11 +1084,12 @@ def track_prices(
 
     logger.info("Tracking %s=%s in %s every %.1fs%s", "ids" if id_mode else "symbols", ",".join(map(str, identifiers)), convert, target_interval, " (one-shot)" if once else "")
 
+    previous_handlers = install_signal_handlers(stop)
     try:
         while not stop.is_set():
             cycle += 1
             now = time.monotonic()
-            if now < next_due and stop.wait(next_due - now):
+            if now < next_due and interruptible_wait(stop, next_due - now):
                 break
 
             if session_requests >= cfg.session_refresh_every:
@@ -983,23 +1101,41 @@ def track_prices(
             result = fetch_prices(session, cfg, identifiers, convert, breaker, metrics, logger, stop, id_mode=id_mode)
             session_requests += result.request_count
 
-            if result.transport_failed:
+            if stop.is_set() and not result.prices:
+                break
+
+            if result.transport_failed and not stop.is_set() and not once and not result.permanent_error:
                 session.close()
                 session = create_session(cfg)
                 session_requests = 0
                 logger.debug("HTTP session recreated after transport failure")
 
             if result.prices:
-                previous = dict(last_prices)
+                # Compare by requested identity, not merely by the displayed symbol.
+                # Check age on every cycle, including after prolonged outages.
+                identities: dict[str, Identifier] = (
+                    {symbol: asset_id for asset_id, symbol in result.id_symbols.items()}
+                    if id_mode else {symbol: symbol for symbol in result.prices}
+                )
+                previous: dict[str, Decimal] = {}
+                for symbol, identifier in identities.items():
+                    point = cache.get(cache_key(identifier, convert))
+                    if point is not None:
+                        age = parse_iso_age(point.fetched_at)
+                        if age is not None and age <= cfg.cache_max_age:
+                            previous[symbol] = point.price
                 emit_prices(result.prices, previous, convert, logger, json_output)
                 ts = utc_now_iso()
-                for symbol, price in result.prices.items():
-                    last_prices[symbol] = price
-                    cache[cache_key(symbol, convert)] = PricePoint(symbol, convert, price, ts)
+                for symbol, identifier in identities.items():
+                    cache[cache_key(identifier, convert)] = PricePoint(
+                        symbol, convert, result.prices[symbol], ts,
+                        identifier if isinstance(identifier, int) else None,
+                    )
                 if result.missing_symbols:
                     logger.warning("No valid current price for: %s", ", ".join(result.missing_symbols))
-                    if not id_mode:
-                        log_cached_prices(result.missing_symbols, convert, cache, cfg, logger)
+                    missing = tuple(int(x) for x in result.missing_symbols) if id_mode else result.missing_symbols
+                    log_cached_prices(missing, convert, cache, cfg, logger)
+                prune_cache(cache, cfg.cache_prune_age)
                 try:
                     cache_store.save(cache)
                 except OSError as exc:
@@ -1008,8 +1144,7 @@ def track_prices(
                     current_interval = max(target_interval, current_interval - cfg.interval_step)
             else:
                 if not result.circuit_open:
-                    if not id_mode:
-                        log_cached_prices(tuple(map(str, identifiers)), convert, cache, cfg, logger)
+                    log_cached_prices(identifiers, convert, cache, cfg, logger)
                 if result.permanent_error:
                     exit_code = 2
                     logger.error("Stopping after permanent API error")
@@ -1042,7 +1177,11 @@ def track_prices(
             next_due = scheduled
 
     finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
         session.close()
+        if stop.signum is not None:
+            logger.info("Shutdown requested by signal %s", stop.signum)
         logger.info("Tracker stopped | %s", metrics.summary())
     return exit_code
 
@@ -1117,14 +1256,16 @@ def main() -> int:
         print(f"Startup error: {exc}", file=sys.stderr)
         return 2
 
+    if urlparse(cfg.api_url).scheme == "http":
+        logger.warning("API URL uses unencrypted HTTP; API key will be transmitted without TLS")
     if not cfg.verify_tls:
         logger.warning("TLS certificate verification is disabled")
     if cfg.proxy_url and cfg.proxy_url.lower().startswith("socks"):
         logger.warning("SOCKS proxy requires requests[socks]/PySocks to be installed")
 
     try:
-        if args.ids is not None:
-            identifiers: Sequence[Identifier] = args.ids
+        if args.ids is not None or (args.symbols is None and cfg.default_ids):
+            identifiers: Sequence[Identifier] = args.ids if args.ids is not None else cfg.default_ids
             id_mode = True
         else:
             identifiers = args.symbols if args.symbols is not None else cfg.default_symbols
