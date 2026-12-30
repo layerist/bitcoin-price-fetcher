@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CoinMarketCap Cryptocurrency Tracker v12.3
+CoinMarketCap Cryptocurrency Tracker v12.4
 
 Production-oriented single-process CMC price poller.
 
@@ -37,6 +37,12 @@ Additional improvements in v12.3:
 - Honors capped Retry-After consistently and clears connection pools before retries.
 - Rejects cache/log path collisions and avoids logging raw transport error details.
 
+Additional improvements in v12.4:
+- Handles malformed error codes and deeply nested corrupt cache files.
+- Preserves retry backoff alongside server-provided minimum delays.
+- Checks rotating-log backup aliases and safely handles literal cache filenames.
+- Avoids raw fatal exception tracebacks and improves session cleanup.
+
 Required environment variable:
     CMC_API_KEY
 
@@ -64,6 +70,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, DecimalException, InvalidOperation, ROUND_HALF_UP
 from email.utils import parsedate_to_datetime
 from enum import Enum
+from itertools import chain
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from statistics import fmean
@@ -76,7 +83,7 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 APP_NAME = "cmc-tracker"
-APP_VERSION = "12.3"
+APP_VERSION = "12.4"
 DEFAULT_API_URL = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest"
 DEFAULT_CACHE_FILE = "cmc_price_cache.json"
 DEFAULT_LOG_FILE = "cmc_tracker.log"
@@ -209,8 +216,13 @@ class Config:
                  cache_path.name.startswith(log_path.name + ".") and
                  cache_path.name[len(log_path.name) + 1:].isdigit())):
             raise ConfigError("Cache file must differ from the log file and its backups")
-        if cache_path.exists() and log_path.exists() and cache_path.samefile(log_path):
-            raise ConfigError("Cache and log files refer to the same file")
+        if cache_path.exists():
+            for candidate in chain((self.log_file,), (
+                self.log_file.with_name(f"{self.log_file.name}.{i}")
+                for i in range(1, self.backup_count + 1)
+            )):
+                if candidate.exists() and cache_path.samefile(candidate):
+                    raise ConfigError("Cache and log files or backups refer to the same file")
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -460,7 +472,10 @@ class PriceCache:
             # Another tracker process may still be writing its own temporary file.
             # Only remove old leftovers, never a potentially active writer's file.
             cutoff = time.time() - 86400
-            for p in self.path.parent.glob(f".{self.path.name}.*.tmp"):
+            prefix = f".{self.path.name}."
+            for p in self.path.parent.iterdir():
+                if not p.name.startswith(prefix) or not p.name.endswith(".tmp"):
+                    continue
                 try:
                     if p.is_file() and p.stat().st_mtime < cutoff:
                         p.unlink()
@@ -476,7 +491,7 @@ class PriceCache:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 return {}
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError, RecursionError) as exc:
                 self.logger.warning("Ignoring unreadable cache %s: %s", self.path, exc)
                 return {}
             if not isinstance(raw, Mapping) or raw.get("version") != self.VERSION:
@@ -687,6 +702,8 @@ def check_cmc_error(
     # by gateways, rather than CMC. Known permanent CMC errors still win.
     if http_status is not None and (http_status in RETRYABLE_STATUS or 500 <= http_status < 600):
         raise RetryableError(f"HTTP {http_status}: {detail}", retry_after)
+    if code == -1 and (http_status is None or 200 <= http_status < 300):
+        raise RetryableError("Malformed CMC error code", retry_after)
     raise PermanentAPIError(f"Unrecognized {detail}")
 
 
@@ -714,12 +731,12 @@ def _matching_data_items(
             return False
         symbol = item.get("symbol")
         return (direct and symbol is None) or (
-            isinstance(symbol, str) and symbol.upper() == identifier.upper()
+            isinstance(symbol, str) and symbol.strip().upper() == identifier.upper()
         )
 
     # Prefer the requested key, but do not accept items identifying a different coin.
     # The fallback scan supports endpoint versions that choose different data keys.
-    for direct, raw in ((True, data.get(key)), *((False, v) for v in data.values())):
+    for direct, raw in chain(((True, data.get(key)),), ((False, v) for v in data.values())):
         items = raw if isinstance(raw, list) else (raw,)
         for item in items:
             if not isinstance(item, Mapping) or id(item) in seen:
@@ -932,8 +949,9 @@ def fetch_prices(
                 return FetchResult({}, permanent_error=detail, request_count=requests_made,
                                    transport_failed=transport_failed)
             except RetryableError as exc:
-                last_wait = (min(cfg.max_retry_after, max(0.0, exc.retry_after))
-                             if exc.retry_after is not None else compute_backoff(attempt, cfg))
+                last_wait = compute_backoff(attempt, cfg)
+                if exc.retry_after is not None:
+                    last_wait = max(last_wait, min(cfg.max_retry_after, max(0.0, exc.retry_after)))
                 logger.warning("Attempt %d/%d failed: %s", attempt, max_attempts, safe_error_text(exc, cfg))
             else:
                 metrics.record_operation(True)
@@ -1084,8 +1102,9 @@ def track_prices(
 
     logger.info("Tracking %s=%s in %s every %.1fs%s", "ids" if id_mode else "symbols", ",".join(map(str, identifiers)), convert, target_interval, " (one-shot)" if once else "")
 
-    previous_handlers = install_signal_handlers(stop)
+    previous_handlers: dict[int, Any] = {}
     try:
+        previous_handlers = install_signal_handlers(stop)
         while not stop.is_set():
             cycle += 1
             now = time.monotonic()
@@ -1252,7 +1271,7 @@ def main() -> int:
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"Startup error: {exc}", file=sys.stderr)
         return 2
 
@@ -1277,8 +1296,8 @@ def main() -> int:
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
         return 130
-    except Exception:
-        logger.exception("Unhandled fatal error")
+    except Exception as exc:
+        logger.error("Unhandled fatal error (%s): %s", type(exc).__name__, safe_error_text(exc, cfg))
         return 1
 
 
